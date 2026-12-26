@@ -1,212 +1,230 @@
-import random, math, csv, datetime, pygame
-from settings import *
+import random
+
+import pygame
+
+from settings import WIDTH, BEAT_DISTANCE, BEAT_TURN, beatFrames
+from background import Background
 from duet import Player
+from effects import Effects
+from hud import drawHud, drawState
 from obstacle import Obstacle
-from backgroundBlock import BackgroundBlock
-from progressBar import ProgressBar
-import pandas as pd
+from palette import blend, paletteFor
+from patterns import buildWave
+from scores import loadBest, saveScore
+
 
 class Level:
-    def __init__(self, surface, scoreFont, tinyFont, username) -> None:
-        self.screen = surface
-        self.font = scoreFont
-        self.tinyFont = tinyFont
+    # Points per step, before the multiplier.
+    scoreSpeed = 0.05
+    minSavedScore = 15
+
+    # A bar that passes this close to a ball's center raises the multiplier.
+    grazeDistance = 20
+    maxMultiplier = 5
+    # Beats without a near miss until the multiplier is lost.
+    comboBeats = 8
+
+    # Lengths in steps.
+    freezeTime = 16
+    deathTime = 60
+    resumeTime = 45
+    bannerTime = 75
+    fadeTime = 60
+
+    def __init__(self, username, sounds, startWave=1) -> None:
         self.username = username
-
-        self.obstacleSpeed = 4
-        self.player = Player(self.screen, self.obstacleSpeed)
-        self.blueRedDist = self.player.rectRed.left - self.player.rectBlue.right
-
-        self.obstacleList = []
-        self.obstacleBuffer = 10
-        self.borderSpacer = 30
-        self.spacer = 180/self.player.rotateSpeed_degrees*self.obstacleSpeed
-        self.obstaclesInScreen = math.ceil(HEIGHT/self.spacer)
-
-        self.backgroundBlockList = []
-        self.nBlocks = 15
-        for i in range(self.nBlocks):
-            self.generateBackgroundBlock(onScreen=True)
-
-        self.score = 0
-        
-        df = pd.read_csv('scores.csv')
-        scoresColumn = df[df.columns[2]]
-        self.maxAllTimeScore = max(scoresColumn)
-        #self.maxAllTimeScore = 20
-
-        index = df.index
-        condition = df['score'] == self.maxAllTimeScore
-        scoreIndex = index[condition]
-
-        scoreRow = scoreIndex.tolist()
-
-        self.maxDate = df['date'][scoreRow].values[0]
-        self.maxDate = self.maxDate.split(" ")[0]
-
-        self.maxUsername = df['username'][scoreRow].values[0]
-
-        self.progresBar = ProgressBar(self.screen, self.score, self.maxAllTimeScore)
-
-        self.levelUp = False
-        self.obstacleSpeedMultiplier = 1.25
-        self.levelFreq = 0
-        self.levelStep = 50
-        self.scoreSpeed = 0.05
-        self.wave = 1
-
-        self.pause = False
-
-    def pauseControl(self):
-        key = pygame.key.get_pressed()
-        if key[pygame.K_ESCAPE]:
-            self.pause = True
-        elif key[pygame.K_BACKSPACE]:
-            self.pause = False
-
-    def appendScoreCSV(self):
-        info=[datetime.datetime.now(), self.username, int(self.score), self.wave]
-        with open('scores.csv', 'a', newline='') as file:
-            Fileout=csv.writer(file, delimiter=',',quoting=csv.QUOTE_NONNUMERIC)
-            Fileout.writerow(info)
-            file.close()
-
-    def generateBackgroundBlock(self, onScreen=False):
-        width = height = random.randint(30, 200)
-        speed = random.random()*self.obstacleSpeed/2.5
-
-        if onScreen:
-            pos = (random.randint(0, WIDTH-width), random.randint(-HEIGHT/2, HEIGHT-height))
-        else:
-            pos = (random.randint(0, WIDTH-width), random.randint(-HEIGHT, -height))
-
-        self.backgroundBlockList.append(BackgroundBlock(self.screen, pos, (width, height), speed))   
-
-    def backgroundHandler(self):
-        if len(self.backgroundBlockList) < self.nBlocks:
-            self.generateBackgroundBlock()
-        
-        for block in self.backgroundBlockList:
-            block.update(self.pause)
-            if block.offScreen():
-                self.backgroundBlockList.remove(block)
+        self.sounds = sounds
+        self.startWave = startWave
+        self.effects = Effects()
+        self.best = loadBest(startWave)
+        self.paused = False
+        # Set when the player asks for the menu.
+        self.left = False
+        # Splats left by crashes, by wave and bar. They outlast the attempt.
+        self.paint = {}
+        self.background = Background()
+        self.palette = paletteFor(startWave)
+        self.reset()
 
     def reset(self):
-        if self.score >= 15:
-            self.appendScoreCSV()
-        self.__init__(self.screen, self.font, self.tinyFont, self.username)
+        self.score = 0
+        self.multiplier = 1
+        self.comboLeft = 0
+        self.dead = 0
+        self.countdown = 0
+        self.beatBest = False
+        self.player = Player()
+        self.startWaveAt(self.startWave)
+        self.banner, self.bannerLeft = f'Wave {self.wave}', self.bannerTime
+        self.sounds.play('start')
 
-    def obstacleUpdate(self):
-        for obstacle in self.obstacleList:
-            if obstacle.offScreen():
-                self.obstacleList.remove(obstacle)
-                continue
+    def startWaveAt(self, wave):
+        self.wave = wave
+        # The palette fades from the last one as fade goes from 0 to 1.
+        self.fadeFrom, self.fade = self.palette, 0
+        self.frames = beatFrames(wave)
+        self.player.turnSpeed = BEAT_TURN/self.frames
+        self.beat = 0
+        # Beats that passed in the last step.
+        self.beatStep = 0
+        self.obstacleList = [Obstacle(bar, (wave, index)) for index, bar in enumerate(buildWave(wave))]
+        self.lastBeat = max(obstacle.bar.beat for obstacle in self.obstacleList)
 
-            elif self.player.rectBlue.colliderect(obstacle.rect) or self.player.rectRed.colliderect(obstacle.rect):
+    @property
+    def progress(self):
+        """Share of the wave that is done, from 0 to 1."""
+        return min(max(self.beat/self.lastBeat, 0), 1)
+
+    def saveRun(self):
+        score = int(self.score)
+        if score >= self.minSavedScore:
+            saveScore(self.username, score, self.wave, self.startWave)
+            self.best = loadBest(self.startWave)
+
+    def pause(self):
+        self.paused = True
+        self.sounds.hush()
+
+    def handleEvent(self, event):
+        key = event.key if event.type == pygame.KEYDOWN else None
+        clicked = event.type == pygame.MOUSEBUTTONDOWN and event.button == 1
+
+        if event.type == pygame.WINDOWFOCUSLOST:
+            self.pause()
+        elif key == pygame.K_m:
+            self.sounds.muted = not self.sounds.muted
+        elif key == pygame.K_ESCAPE and not self.paused:
+            self.pause()
+        elif event.type == pygame.KEYUP and event.key == pygame.K_q and self.paused:
+            # Not on the press, because its letter would arrive in the menu's name field.
+            self.leave()
+        elif (key is not None and not (key == pygame.K_q and self.paused)) or clicked:
+            if self.paused:
+                self.paused = False
+                self.countdown = 0 if self.dead else self.resumeTime
+            elif self.dead > self.freezeTime:
                 self.reset()
 
-            obstacle.update(self.obstacleSpeed, self.pause)
+    def leave(self):
+        """Stop the run, keeping its score. A crash has already saved it."""
+        self.left = True
+        self.sounds.hush()
+        if not self.dead:
+            self.saveRun()
 
-    def obstacleHandler(self):
-        self.levelFreq += self.scoreSpeed
-        self.obstacleUpdate()
+    def announce(self, text, sound):
+        self.banner, self.bannerLeft = text, self.bannerTime
+        self.sounds.play(sound)
 
-        if self.levelFreq >= self.levelStep:
-            self.levelUp = True
+    def nextWave(self):
+        self.startWaveAt(self.wave+1)
+        self.announce(f'Wave {self.wave}', 'wave')
+        self.effects.shockwave(self.player.center, self.palette.bar, WIDTH*0.7)
 
-            if len(self.obstacleList) == 0:
-                self.obstacleSpeed = int(self.obstacleSpeed*1.4)
-                self.player.rotateSpeed_degrees = int(self.player.rotateSpeed_degrees*1.3)
+    def crash(self, ball, obstacle):
+        self.dead = 1
+        self.beatStep = self.player.turn = 0
+        self.player.hidden = ball
+        self.player.trail.clear()
 
-                self.spacer = 180/self.player.rotateSpeed_degrees * self.obstacleSpeed
+        pos, color = self.player.balls()[ball], self.player.colors[ball]
+        if obstacle.key:
+            self.paint.setdefault(obstacle.key, []).append((*obstacle.toLocal(pos), color, random.random()))
+        self.effects.burst(pos, color, 70, 11)
+        self.effects.shockwave(pos, color, 170)
+        self.effects.shake = 14
+        self.sounds.hush()
+        self.sounds.play('crash')
+        self.saveRun()
 
-                self.levelFreq = 0
-                self.wave += 1
+    def updateDead(self):
+        """Hold still for the impact, then rewind to the start."""
+        self.dead += 1
+        if self.dead > self.deathTime:
+            self.reset()
+        elif self.dead > self.freezeTime:
+            self.player.hidden = None
+            self.player.rewind()
+            self.moveBars(-1.6*(self.dead-self.freezeTime)/BEAT_DISTANCE)
 
-                self.obstaclesInScreen = math.ceil(HEIGHT/self.spacer)
+    def moveBars(self, beats):
+        self.beatStep = beats
+        self.beat += beats
+        for obstacle in self.obstacleList:
+            obstacle.update(self.beat)
 
-                self.levelUp = False
+    def checkObstacles(self):
+        """Handle crashes and near misses. Return whether the player crashed."""
+        balls = self.player.balls()
+        for obstacle in self.obstacleList:
+            if not obstacle.onScreen():
+                continue
+            distances = [obstacle.distance(ball) for ball in balls]
+            distance = min(distances)
+            ball = distances.index(distance)
+            if distance < self.player.hitRadius:
+                self.crash(ball, obstacle)
+                return True
 
-        if len(self.obstacleList) < self.obstaclesInScreen and not self.levelUp:
+            obstacle.closest = min(obstacle.closest, distance)
+            # Wait until the bar moves away, so a crash never counts as a near miss.
+            if not obstacle.grazed and obstacle.closest < self.grazeDistance and distance > obstacle.closest+2:
+                obstacle.grazed = True
+                self.graze(balls[ball])
+        return False
 
-            width, height = WIDTH/1.8-self.borderSpacer, HEIGHT/150
-            length = 1
+    def graze(self, pos):
+        self.sounds.play('graze', self.multiplier-1)
+        self.multiplier = min(self.multiplier+1, self.maxMultiplier)
+        self.comboLeft = 1
+        self.effects.burst(pos, self.palette.bar, 6+4*self.multiplier, 5)
 
-            randomInt = random.randint(1, 3)
-            randomInt2 = random.randint(1, 2)
+    def update(self, direction):
+        """Advance the game by one step. direction is 1 (left), -1 (right) or 0."""
+        if self.countdown:
+            self.countdown -= 1
+            self.beatStep = self.player.turn = 0
+            return
 
-            if len(self.obstacleList) == 0:
-                lastObstacleY = -height
-            
-            else:
-                lastObstacleY = self.obstacleList[-1].rect.y
+        if self.fade < 1:
+            self.fade = min(1, self.fade+1/self.fadeTime)
+            self.palette = blend(self.fadeFrom, paletteFor(self.wave), self.fade)
+        self.effects.update()
+        if self.dead:
+            self.updateDead()
+            return
 
-            if randomInt == 1 and randomInt2 == 1:
-                lastObstacleY -= self.spacer
+        self.score += self.scoreSpeed*self.multiplier
+        # Share of the combo time that is left.
+        self.comboLeft = max(0, self.comboLeft-1/(self.comboBeats*self.frames))
+        if not self.comboLeft:
+            self.multiplier = 1
+        self.bannerLeft = max(0, self.bannerLeft-1)
+        if self.best and not self.beatBest and int(self.score) > self.best[0]:
+            self.beatBest = True
+            self.announce('New best!', 'best')
 
-            randomInt = random.randint(1, 4)
+        self.background.update(self.player.trailSpeed/4)
+        self.player.update(direction, BEAT_DISTANCE/self.frames)
+        self.moveBars(1/self.frames)
+        self.sounds.step(self.beat, self.wave, self.multiplier)
+        if self.checkObstacles():
+            return
+        if all(obstacle.offScreen() for obstacle in self.obstacleList):
+            self.nextWave()
 
-            if randomInt == 1:
-                for i in range(length):
-                    self.obstacleList.append(Obstacle(self.screen, (width, height), (self.borderSpacer, lastObstacleY-(i*self.spacer+self.spacer)), self.obstacleSpeed))  
+    def draw(self, view, ahead):
+        """Draw the game a fraction of a step ahead, for smooth motion at any refresh rate without added delay."""
+        shake = 0 if self.paused else self.effects.shake*view.scale
+        view.shake = random.uniform(-shake, shake), random.uniform(-shake, shake)
 
-            elif randomInt == 2:
-                for i in range(length):
-                    self.obstacleList.append(Obstacle(self.screen, (width, height), (WIDTH-width-self.borderSpacer, lastObstacleY-(i*self.spacer+self.spacer)), self.obstacleSpeed))  
-
-            elif randomInt == 3 and randomInt2 == 2:
-                self.obstacleList.append(Obstacle(self.screen, (width/2, height), (WIDTH/2-width/2/2, lastObstacleY-self.spacer), self.obstacleSpeed))
-
-            elif randomInt == 4 and randomInt2 == 1:
-                self.obstacleList.append(Obstacle(self.screen, (width/2, height), (WIDTH/2-width/4 - width/3, lastObstacleY-self.spacer), self.obstacleSpeed))
-                lastObstacleY -= self.spacer
-                self.obstacleList.append(Obstacle(self.screen, (width/2, height), (WIDTH/2-width/4 + width/3, lastObstacleY-self.spacer), self.obstacleSpeed))
-
-
-    def scoreBoard(self):
-        spacer = 5
-        scoreText = self.font.render(f'{int(self.score)}', True, 'white')
-        scoreWidth, scoreHeight = scoreText.get_width(), scoreText.get_height()
-
-        waveText = self.tinyFont.render(f'Wave: {self.wave}', True, 'white')
-        waveWidth = waveText.get_width()
-
-        maxScoreText = self.font.render(f'{self.maxAllTimeScore}', True, 'white')
-        maxScoreHeight = maxScoreText.get_height()
-
-        maxDateText = self.tinyFont.render(f'{self.maxDate}', True, 'white')
-        maxDateHeight = maxDateText.get_height()
-
-        maxUsernameText = self.tinyFont.render(f'{self.maxUsername}', True, 'white')
-
-        loggedInText = self.tinyFont.render(f'Logged in as:', True, 'white')
-        loggedInWidth, loggedInHeight = loggedInText.get_width(), loggedInText.get_height()
-
-        usernameText = self.tinyFont.render(f'{self.username}', True, 'white')
-        usernameWidth = usernameText.get_width()
-
-        #fpsText = self.tinyFont.render(f'FPS: {self.fps}', True, 'white')
-        #fpsHeight = fpsText.get_height()
-
-        self.screen.blit(scoreText, (WIDTH/2-scoreWidth/2, spacer))
-        self.screen.blit(waveText, (WIDTH/2-waveWidth/2, scoreHeight+spacer*2))
-
-        self.screen.blit(maxScoreText, (spacer, spacer))
-        self.screen.blit(maxDateText, (spacer, maxScoreHeight+spacer*2))
-        self.screen.blit(maxUsernameText, (spacer, maxScoreHeight+maxDateHeight+spacer*3))
-        
-        self.screen.blit(loggedInText, (WIDTH-loggedInWidth-spacer, spacer))
-        self.screen.blit(usernameText, (WIDTH-usernameWidth-spacer, loggedInHeight+spacer*2))
-
-        #self.screen.blit(fpsText, (0, HEIGHT-fpsHeight))
-        
-    def update(self, fps):
-        if not self.pause:
-            self.score += self.scoreSpeed
-        self.fps = int(fps)
-        self.pauseControl()
-        self.backgroundHandler()
-        self.player.update(self.pause)
-        self.obstacleHandler()
-        self.scoreBoard()
-        self.progresBar.update(self.score)
+        view.window.fill(self.palette.background)
+        beat = self.beat+self.beatStep*ahead
+        self.background.draw(view, 0 if self.dead or self.countdown else ahead*self.player.trailSpeed/4, self.palette, beat)
+        drawHud(view, self)
+        self.player.draw(view, ahead, self.palette)
+        for obstacle in self.obstacleList:
+            if obstacle.onScreen():
+                obstacle.draw(view, beat, self.palette, self.paint.get(obstacle.key, ()))
+        self.effects.draw(view, self.palette)
+        drawState(view, self)

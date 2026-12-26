@@ -1,0 +1,11 @@
+[project]
+name = "duet-copy"
+version = "1.0.0"
+description = "A Duet-style arcade game made with pygame"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = ["pygame-ce>=2.5.6"]
+
+[tool.uv]
+package = false

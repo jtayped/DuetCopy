@@ -1,0 +1,10 @@
+# Python
+__pycache__/
+.venv/
+
+# The player's own scores, and the copy written while upgrading them
+scores.csv
+*.tmp
+
+# Local tools
+.claude/
